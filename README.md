@@ -52,6 +52,8 @@ Full list of features available in the [documentation](https://xray-checker.kuto
 
 ## 🚀 Quick Start
 
+For the NPVPN subscription probe, see the [Russian setup guide](README_RU.md#проба-доступности-подписки-npvpn-через-docker).
+
 ### Docker
 
 ```bash
