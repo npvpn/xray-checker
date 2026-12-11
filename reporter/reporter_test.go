@@ -1,0 +1,103 @@
+package reporter
+
+import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"sort"
+	"strings"
+	"testing"
+
+	"xray-checker/checker"
+	"xray-checker/config"
+	"xray-checker/models"
+)
+
+func keys(m map[string]any) string {
+	var k []string
+	for key := range m {
+		k = append(k, key)
+	}
+	sort.Strings(k)
+	return strings.Join(k, ",")
+}
+
+// Ловит: поломку контракта с ingest (xray-ingest/app/schemas.py в ext-grafana). Переименовали
+// поле или убрали checks → ingest отвечает 422 или молча теряет проверки, дашборд пустеет.
+// Один хост: через xray — отказ (на порту никого), напрямую — успех.
+func TestPayloadMatchesIngestContract(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/ip" {
+			w.Write([]byte("1.2.3.4"))
+			return
+		}
+		w.Write(make([]byte, 100))
+	}))
+	defer srv.Close()
+
+	old := config.CLIConfig
+	t.Cleanup(func() { config.CLIConfig = old })
+	config.CLIConfig.Report.Slug = " ekb-test "
+	config.CLIConfig.Report.Region = "RU"
+	config.CLIConfig.Report.City = "Екатеринбург"
+	config.CLIConfig.Proxy.CheckMethod = "download"
+
+	p := &models.ProxyConfig{Protocol: "vless", Server: "10.0.0.1", Port: 443, Name: "Германия #2", StableID: "id1"}
+	pc := checker.NewProxyChecker([]*models.ProxyConfig{p}, 1, srv.URL+"/ip", 5, "",
+		[]string{srv.URL + "/x"}, 5, 50, []string{srv.URL + "/d"}, 50, "download", 0)
+	pc.CheckAllProxies()
+
+	payload, err := buildPayload(pc, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := json.Marshal(payload)
+	var got map[string]any
+	json.Unmarshal(raw, &got)
+
+	if k := keys(got); k != "check_method,checked_at,checker_version,probe,proxies,public_ip,subscription_name,summary" &&
+		k != "check_method,checked_at,checker_version,probe,proxies,public_ip,summary" {
+		t.Errorf("верхний уровень: %s", k)
+	}
+	if got["public_ip"] != "1.2.3.4" || got["check_method"] != "download" {
+		t.Errorf("public_ip=%v check_method=%v", got["public_ip"], got["check_method"])
+	}
+
+	probe := got["probe"].(map[string]any)
+	if k := keys(probe); k != "city,name,region,slug" {
+		t.Errorf("probe: %s (operator больше не шлём, name обязателен)", k)
+	}
+	if probe["slug"] != "ekb-test" || probe["name"] != "ekb-test" {
+		t.Errorf("probe slug=%v name=%v: ждали ekb-test в обоих (name = slug)", probe["slug"], probe["name"])
+	}
+
+	proxies := got["proxies"].([]any)
+	if len(proxies) != 1 {
+		t.Fatalf("proxies: %d", len(proxies))
+	}
+	px := proxies[0].(map[string]any)
+	if k := keys(px); k != "address,checks,name,online,protocol,stable_id" {
+		t.Errorf("proxy: %s", k)
+	}
+	if px["online"] != false || px["address"] != "10.0.0.1:443" {
+		t.Errorf("proxy online=%v address=%v", px["online"], px["address"])
+	}
+
+	checks := px["checks"].([]any)
+	if len(checks) != 2 {
+		t.Fatalf("checks: %d, ждали 2 (xray + direct)", len(checks))
+	}
+	xray, direct := checks[0].(map[string]any), checks[1].(map[string]any)
+	if k := keys(xray); k != "bytes,error,success,total_ms,ttfb_ms,url,via" {
+		t.Errorf("check xray: %s", k)
+	}
+	if k := keys(direct); k != "bytes,success,total_ms,ttfb_ms,url,via" {
+		t.Errorf("check direct: %s (error без ошибки не шлём)", k)
+	}
+	if xray["via"] != "xray" || xray["success"] != false || xray["url"] != srv.URL+"/x" {
+		t.Errorf("check xray: %v", xray)
+	}
+	if direct["via"] != "direct" || direct["success"] != true || direct["bytes"].(float64) < 50 {
+		t.Errorf("check direct: %v", direct)
+	}
+}

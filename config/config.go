@@ -73,13 +73,11 @@ type CLI struct {
 	} `embed:"" prefix:""`
 
 	Report struct {
-		URL      string `name:"report-url" help:"URL to POST probe check results (telegram_bot API)" default:"" env:"REPORT_URL"`
-		Token    string `name:"report-token" help:"Bearer token for report API" default:"" env:"REPORT_TOKEN"`
-		Slug     string `name:"probe-slug" help:"Unique probe identifier" default:"" env:"PROBE_SLUG"`
-		Name     string `name:"probe-name" help:"Human-readable probe name" default:"" env:"PROBE_NAME"`
-		Region   string `name:"probe-region" help:"Probe region label" default:"" env:"PROBE_REGION"`
-		City     string `name:"probe-city" help:"Probe city label" default:"" env:"PROBE_CITY"`
-		Operator string `name:"probe-operator" help:"Probe ISP/operator label" default:"" env:"PROBE_OPERATOR"`
+		URL    string `name:"report-url" help:"URL to POST probe check results (telegram_bot API)" default:"" env:"REPORT_URL"`
+		Token  string `name:"report-token" help:"Bearer token for report API" default:"" env:"REPORT_TOKEN"`
+		Slug   string `name:"probe-slug" help:"Unique probe identifier" default:"" env:"PROBE_SLUG"`
+		Region string `name:"probe-region" help:"Probe region label" default:"" env:"PROBE_REGION"`
+		City   string `name:"probe-city" help:"Probe city label" default:"" env:"PROBE_CITY"`
 	} `embed:"" prefix:""`
 
 	Version  VersionFlag `name:"version" help:"Print version information and quit"`

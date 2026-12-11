@@ -16,28 +16,39 @@ import (
 )
 
 type probeMeta struct {
-	Slug     string  `json:"slug"`
-	Name     string  `json:"name"`
-	Region   string  `json:"region"`
-	City     *string `json:"city,omitempty"`
-	Operator *string `json:"operator,omitempty"`
+	Slug   string  `json:"slug"`
+	Name   string  `json:"name"`
+	Region string  `json:"region"`
+	City   *string `json:"city,omitempty"`
 }
 
 type summaryPayload struct {
-	Total        int   `json:"total"`
-	Online       int   `json:"online"`
-	Offline      int   `json:"offline"`
-	AvgLatencyMs *int  `json:"avg_latency_ms,omitempty"`
+	Total        int  `json:"total"`
+	Online       int  `json:"online"`
+	Offline      int  `json:"offline"`
+	AvgLatencyMs *int `json:"avg_latency_ms,omitempty"`
 }
 
 type proxyPayload struct {
-	StableID  string `json:"stable_id"`
-	Name      string `json:"name"`
-	SubName   string `json:"sub_name,omitempty"`
-	Protocol  string `json:"protocol"`
-	Address   string `json:"address"`
-	Online    bool   `json:"online"`
-	LatencyMs *int   `json:"latency_ms,omitempty"`
+	StableID  string         `json:"stable_id"`
+	Name      string         `json:"name"`
+	SubName   string         `json:"sub_name,omitempty"`
+	Protocol  string         `json:"protocol"`
+	Address   string         `json:"address"`
+	Online    bool           `json:"online"`
+	LatencyMs *int           `json:"latency_ms,omitempty"`
+	Checks    []checkPayload `json:"checks,omitempty"`
+}
+
+// checkPayload — одна проверка скачиванием одного адреса у прокси (только метод download).
+type checkPayload struct {
+	URL     string `json:"url"`
+	Via     string `json:"via"`
+	Success bool   `json:"success"`
+	Bytes   int64  `json:"bytes"`
+	TTFBMs  int64  `json:"ttfb_ms"`
+	TotalMs int64  `json:"total_ms"`
+	Error   string `json:"error,omitempty"`
 }
 
 type reportPayload struct {
@@ -93,6 +104,19 @@ func buildPayload(proxyChecker *checker.ProxyChecker, version string) (reportPay
 			offline++
 		}
 
+		var checks []checkPayload
+		for _, c := range proxyChecker.GetDownloadChecksByStableID(proxy.StableID) {
+			checks = append(checks, checkPayload{
+				URL:     c.URL,
+				Via:     c.Via,
+				Success: c.Success,
+				Bytes:   c.Bytes,
+				TTFBMs:  c.TTFB.Milliseconds(),
+				TotalMs: c.Total.Milliseconds(),
+				Error:   c.Error,
+			})
+		}
+
 		address := fmt.Sprintf("%s:%d", proxy.Server, proxy.Port)
 		proxyResults = append(proxyResults, proxyPayload{
 			StableID:  proxy.StableID,
@@ -102,6 +126,7 @@ func buildPayload(proxyChecker *checker.ProxyChecker, version string) (reportPay
 			Address:   address,
 			Online:    status,
 			LatencyMs: optionalInt64(latency.Milliseconds()),
+			Checks:    checks,
 		})
 	}
 
@@ -124,18 +149,12 @@ func buildPayload(proxyChecker *checker.ProxyChecker, version string) (reportPay
 		}
 	}
 
-	probeName := strings.TrimSpace(cfg.Name)
-	if probeName == "" {
-		probeName = slug
-	}
-
 	return reportPayload{
 		Probe: probeMeta{
-			Slug:     slug,
-			Name:     probeName,
-			Region:   strings.TrimSpace(cfg.Region),
-			City:     optionalString(cfg.City),
-			Operator: optionalString(cfg.Operator),
+			Slug:   slug,
+			Name:   slug, // ingest требует name; отдельного имени у точки нет, ключ — slug
+			Region: strings.TrimSpace(cfg.Region),
+			City:   optionalString(cfg.City),
 		},
 		CheckedAt:        time.Now().UTC(),
 		CheckerVersion:   version,
