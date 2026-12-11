@@ -33,17 +33,19 @@ type CLI struct {
 	} `embed:"" prefix:""`
 
 	Proxy struct {
-		CheckInterval    int    `name:"proxy-check-interval" help:"Interval for proxy checks in seconds" default:"300" env:"PROXY_CHECK_INTERVAL"`
-		CheckConcurrency int    `name:"proxy-check-concurrency" help:"Max proxies checked in parallel per cycle (0 = unlimited)" default:"0" env:"PROXY_CHECK_CONCURRENCY"`
-		CheckMethod      string `name:"proxy-check-method" help:"Method for checking proxy, ip, status or download" default:"ip" env:"PROXY_CHECK_METHOD"`
-		IpCheckUrl       string `name:"proxy-ip-check-url" help:"Service URL for IP checking" default:"https://api.ipify.org?format=text" env:"PROXY_IP_CHECK_URL"`
-		StatusCheckUrl   string `name:"proxy-status-check-url" help:"Response status generator, used by check-method=status" default:"http://cp.cloudflare.com/generate_204" env:"PROXY_STATUS_CHECK_URL"`
-		DownloadUrl      string `name:"proxy-download-url" help:"URL for file download checking, used by check-method=download" default:"https://proof.ovh.net/files/1Mb.dat" env:"PROXY_DOWNLOAD_URL"`
-		DownloadTimeout  int    `name:"proxy-download-timeout" help:"Timeout for download checking in seconds" default:"60" env:"PROXY_DOWNLOAD_TIMEOUT"`
-		DownloadMinSize  int64  `name:"proxy-download-min-size" help:"Minimum bytes to download for successful check" default:"51200" env:"PROXY_DOWNLOAD_MIN_SIZE"`
-		Timeout          int    `name:"proxy-timeout" help:"Timeout for IP checking in seconds" default:"30" env:"PROXY_TIMEOUT"`
-		SimulateLatency  bool   `name:"simulate-latency" help:"Whether to add latency to the response" default:"true" env:"SIMULATE_LATENCY"`
-		ResolveDomains   bool   `name:"proxy-resolve-domains" help:"Resolve proxy server domains into IPs and expand configs" env:"PROXY_RESOLVE_DOMAINS"`
+		CheckInterval         int      `name:"proxy-check-interval" help:"Interval for proxy checks in seconds" default:"300" env:"PROXY_CHECK_INTERVAL"`
+		CheckConcurrency      int      `name:"proxy-check-concurrency" help:"Max proxies checked in parallel per cycle (0 = unlimited)" default:"0" env:"PROXY_CHECK_CONCURRENCY"`
+		CheckMethod           string   `name:"proxy-check-method" help:"Method for checking proxy, ip, status or download" default:"ip" env:"PROXY_CHECK_METHOD"`
+		IpCheckUrl            string   `name:"proxy-ip-check-url" help:"Service URL for IP checking" default:"https://api.ipify.org?format=text" env:"PROXY_IP_CHECK_URL"`
+		StatusCheckUrl        string   `name:"proxy-status-check-url" help:"Response status generator, used by check-method=status" default:"http://cp.cloudflare.com/generate_204" env:"PROXY_STATUS_CHECK_URL"`
+		DownloadUrlTarget     []string `name:"proxy-download-url" help:"URL for file download checking, used by check-method=download" default:"https://proof.ovh.net/files/1Mb.dat" env:"PROXY_DOWNLOAD_URL"`
+		DownloadTimeout       int      `name:"proxy-download-timeout" help:"Timeout for download checking in seconds" default:"60" env:"PROXY_DOWNLOAD_TIMEOUT"`
+		DownloadMinSize       int64    `name:"proxy-download-min-size" help:"Minimum bytes to download for successful check" default:"51200" env:"PROXY_DOWNLOAD_MIN_SIZE"`
+		DownloadUrlCensor     []string `name:"proxy-download-url-censor" help:"URLs checked directly from the probe (no proxy), comma-separated: is the probe itself online" default:"https://max.ru/" env:"PROXY_DOWNLOAD_URL_CENSOR"`
+		DownloadCensorMinSize int64    `name:"proxy-download-censor-min-size" help:"Minimum bytes for a successful direct check" default:"18000" env:"PROXY_DOWNLOAD_CENSOR_MIN_SIZE"`
+		Timeout               int      `name:"proxy-timeout" help:"Timeout for IP checking in seconds" default:"30" env:"PROXY_TIMEOUT"`
+		SimulateLatency       bool     `name:"simulate-latency" help:"Whether to add latency to the response" default:"true" env:"SIMULATE_LATENCY"`
+		ResolveDomains        bool     `name:"proxy-resolve-domains" help:"Resolve proxy server domains into IPs and expand configs" env:"PROXY_RESOLVE_DOMAINS"`
 	} `embed:"" prefix:""`
 
 	Xray struct {
@@ -71,13 +73,11 @@ type CLI struct {
 	} `embed:"" prefix:""`
 
 	Report struct {
-		URL      string `name:"report-url" help:"URL to POST probe check results (telegram_bot API)" default:"" env:"REPORT_URL"`
-		Token    string `name:"report-token" help:"Bearer token for report API" default:"" env:"REPORT_TOKEN"`
-		Slug     string `name:"probe-slug" help:"Unique probe identifier" default:"" env:"PROBE_SLUG"`
-		Name     string `name:"probe-name" help:"Human-readable probe name" default:"" env:"PROBE_NAME"`
-		Region   string `name:"probe-region" help:"Probe region label" default:"" env:"PROBE_REGION"`
-		City     string `name:"probe-city" help:"Probe city label" default:"" env:"PROBE_CITY"`
-		Operator string `name:"probe-operator" help:"Probe ISP/operator label" default:"" env:"PROBE_OPERATOR"`
+		URL    string `name:"report-url" help:"URL to POST probe check results (telegram_bot API)" default:"" env:"REPORT_URL"`
+		Token  string `name:"report-token" help:"Bearer token for report API" default:"" env:"REPORT_TOKEN"`
+		Slug   string `name:"probe-slug" help:"Unique probe identifier" default:"" env:"PROBE_SLUG"`
+		Region string `name:"probe-region" help:"Probe region label" default:"" env:"PROBE_REGION"`
+		City   string `name:"probe-city" help:"Probe city label" default:"" env:"PROBE_CITY"`
 	} `embed:"" prefix:""`
 
 	Version  VersionFlag `name:"version" help:"Print version information and quit"`

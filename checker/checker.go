@@ -7,13 +7,20 @@ import (
 	"net/http"
 	"net/http/httptrace"
 	"net/url"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"xray-checker/logger"
 	"xray-checker/metrics"
 	"xray-checker/models"
 )
+
+// Прямых проверок (censorURL) за проход: интернет пробы от хоста не зависит,
+// поэтому не на каждый хост, а на первые directChecksPerRun проверяемых.
+// Для правила «открылось большинство» нечётное число без ничьих.
+const directChecksPerRun = 5
 
 type ProxyChecker struct {
 	proxies          []*models.ProxyConfig
@@ -25,11 +32,14 @@ type ProxyChecker struct {
 	ipInitialized    bool
 	ipCheckTimeout   int
 	genMethodURL     string
-	downloadURL      string
+	downloadURL      []string
 	downloadTimeout  int
 	downloadMinSize  int64
+	censorURL        []string // адреса прямой проверки с пробы, без прокси
+	censorMinSize    int64    // порог прямой проверки, байт
 	checkMethod      string
-	checkConcurrency int // max proxies checked in parallel per cycle; 0 = unlimited
+	checkConcurrency int          // max proxies checked in parallel per cycle; 0 = unlimited
+	directLeft       atomic.Int64 // сколько прямых проверок ещё осталось в этом проходе
 	mu               sync.RWMutex
 }
 
@@ -41,9 +51,22 @@ type proxyResult struct {
 	status    bool
 	latency   time.Duration
 	lastCheck time.Time
+	checks    []DownloadCheck // по одной на каждый адрес скачивания; nil для методов ip/status
 }
 
-func NewProxyChecker(proxies []*models.ProxyConfig, startPort int, ipCheckURL string, ipCheckTimeout int, genMethodURL string, downloadURL string, downloadTimeout int, downloadMinSize int64, checkMethod string, checkConcurrency int) *ProxyChecker {
+// DownloadCheck — результат скачивания одного адреса: через прокси (xray)
+// или напрямую с пробы.
+type DownloadCheck struct {
+	URL     string        // что скачивали
+	Via     string        // "xray" — через прокси, "direct" — напрямую с пробы
+	Success bool          // получено не меньше minSize байт (свой порог у xray и у direct)
+	Bytes   int64         // сколько байт пришло до успеха, ошибки или таймаута
+	TTFB    time.Duration // время до первого байта ответа
+	Total   time.Duration // время до остановки скачивания
+	Error   string        // пусто, если ошибки не было
+}
+
+func NewProxyChecker(proxies []*models.ProxyConfig, startPort int, ipCheckURL string, ipCheckTimeout int, genMethodURL string, downloadURL []string, downloadTimeout int, downloadMinSize int64, censorURL []string, censorMinSize int64, checkMethod string, checkConcurrency int) *ProxyChecker {
 	return &ProxyChecker{
 		proxies:   proxies,
 		startPort: startPort,
@@ -56,30 +79,54 @@ func NewProxyChecker(proxies []*models.ProxyConfig, startPort int, ipCheckURL st
 		downloadURL:      downloadURL,
 		downloadTimeout:  downloadTimeout,
 		downloadMinSize:  downloadMinSize,
+		censorURL:        censorURL,
+		censorMinSize:    censorMinSize,
 		checkMethod:      checkMethod,
 		checkConcurrency: checkConcurrency,
 	}
 }
 
+// GetCurrentIP — публичный IP пробы, узнанный в начале текущего прохода.
+// До первого прохода узнаёт его сам.
 func (pc *ProxyChecker) GetCurrentIP() (string, error) {
-	if pc.ipInitialized && pc.currentIP != "" {
-		return pc.currentIP, nil
+	pc.mu.RLock()
+	ip, ok := pc.currentIP, pc.ipInitialized
+	pc.mu.RUnlock()
+	if ok && ip != "" {
+		return ip, nil
 	}
+	return pc.RefreshCurrentIP()
+}
 
-	resp, err := pc.httpClient.Get(pc.ipCheck)
+// RefreshCurrentIP узнаёт публичный IP пробы заново, напрямую — так же, как ходят
+// прямые проверки (без прокси из переменных окружения). Вызывается в начале каждого
+// прохода: IP в отчёте — тот, с которого шли проверки. Если на машине включат VPN,
+// IP (и AS на дашборде) сменится на следующем проходе.
+func (pc *ProxyChecker) RefreshCurrentIP() (string, error) {
+	client := &http.Client{
+		Transport: &http.Transport{DisableKeepAlives: true},
+		Timeout:   pc.httpClient.Timeout,
+	}
+	resp, err := client.Get(pc.ipCheck)
 	if err != nil {
 		return "", fmt.Errorf("error getting current IP: %v", err)
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return "", fmt.Errorf("error getting current IP: HTTP status %d", resp.StatusCode)
+	}
 
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
 		return "", fmt.Errorf("error reading response: %v", err)
 	}
 
-	pc.currentIP = string(body)
+	ip := strings.TrimSpace(string(body))
+	pc.mu.Lock()
+	pc.currentIP = ip
 	pc.ipInitialized = true
-	return pc.currentIP, nil
+	pc.mu.Unlock()
+	return ip, nil
 }
 
 func (pc *ProxyChecker) CheckProxy(proxy *models.ProxyConfig) {
@@ -116,16 +163,17 @@ func (pc *ProxyChecker) checkProxyInternal(proxy *models.ProxyConfig) {
 
 	metricKey := proxyMetricKey(proxy)
 
-	storeResult := func(status bool, latency time.Duration) {
+	storeResult := func(status bool, latency time.Duration, checks []DownloadCheck) {
 		pc.results.Store(metricKey, proxyResult{
 			status:    status,
 			latency:   latency,
 			lastCheck: time.Now(),
+			checks:    checks,
 		})
 	}
 
 	setFailed := func() {
-		storeResult(false, 0)
+		storeResult(false, 0, nil)
 	}
 
 	proxyURL := fmt.Sprintf("socks5://127.0.0.1:%d", pc.startPort+proxy.Index)
@@ -155,7 +203,62 @@ func (pc *ProxyChecker) checkProxyInternal(proxy *models.ProxyConfig) {
 	} else if pc.checkMethod == "status" {
 		checkSuccess, logMessage, latency, checkErr = pc.checkByGen(client)
 	} else if pc.checkMethod == "download" {
-		checkSuccess, logMessage, latency, checkErr = pc.checkByDownload(client)
+		if len(pc.downloadURL) == 0 {
+			logger.Error("%s | download URL not configured", proxy.Name)
+			setFailed()
+			return
+		}
+
+		// Свои адреса напрямую с пробы, без прокси (censorURL): есть ли интернет у самой
+		// пробы в тот же момент. Идут параллельно с проверками через xray.
+		// Как браузер: отпечаток TLS и заголовки Chrome (browser.go); каждая проверка с нового соединения.
+		// Не у каждого хоста: только пока не кончились directChecksPerRun на этот проход.
+		var direct []DownloadCheck
+		var wg sync.WaitGroup
+		if pc.directLeft.Add(-1) >= 0 {
+			directClient := &http.Client{
+				Transport: newBrowserTransport(),
+			}
+			direct = make([]DownloadCheck, len(pc.censorURL))
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for i, u := range pc.censorURL {
+					direct[i] = pc.checkByDownload(directClient, u, pc.censorMinSize)
+					direct[i].Via = "direct"
+				}
+			}()
+		}
+
+		var checks []DownloadCheck
+		failed := 0
+		for _, u := range pc.downloadURL {
+			c := pc.checkByDownload(client, u, pc.downloadMinSize)
+			c.Via = "xray"
+			checks = append(checks, c)
+			if !c.Success {
+				failed++
+			}
+		}
+		wg.Wait()
+		checks = append(checks, direct...)
+
+		for _, x := range checks {
+			if x.Success {
+				logger.Result("%s | %s | %s | Success | %d bytes | TTFB: %s | Total: %s", proxy.Name, x.Via, x.URL, x.Bytes, x.TTFB, x.Total)
+			} else {
+				logger.Error("%s | %s | %s | Failed | %d bytes | TTFB: %s | Total: %s | %s", proxy.Name, x.Via, x.URL, x.Bytes, x.TTFB, x.Total, x.Error)
+			}
+		}
+
+		// С этой пробы хост online, только если через xray скачались все адреса;
+		// какие не скачались — в checks. Это единственное место правила:
+		// дашборды и алерты берут online как есть.
+		// TODO: возможно, лучше перенести правило в БД ext-grafana (VIEW поверх
+		// xray_probe_checks): тогда для его смены не придётся обновлять каждую пробу.
+		// Задержка — как раньше: TTFB первого адреса.
+		storeResult(failed == 0, checks[0].TTFB, checks)
+		return
 	} else {
 		logger.Error("Invalid check method: %s", pc.checkMethod)
 		return
@@ -173,7 +276,7 @@ func (pc *ProxyChecker) checkProxyInternal(proxy *models.ProxyConfig) {
 		setFailed()
 	} else {
 		logger.Result("%s | Success | %s | Latency: %s", proxy.Name, logMessage, latency)
-		storeResult(true, latency)
+		storeResult(true, latency, nil)
 	}
 }
 
@@ -233,14 +336,18 @@ func (pc *ProxyChecker) checkByGen(client *http.Client) (bool, string, time.Dura
 	return resp.StatusCode >= 200 && resp.StatusCode < 300, logMessage, ttfb, nil
 }
 
-func (pc *ProxyChecker) checkByDownload(client *http.Client) (bool, string, time.Duration, error) {
-	if pc.downloadURL == "" {
-		return false, "Download URL not configured", 0, fmt.Errorf("download URL not configured")
+func (pc *ProxyChecker) checkByDownload(client *http.Client, targetURL string, minSize int64) DownloadCheck {
+	check := DownloadCheck{URL: targetURL}
+
+	if targetURL == "" {
+		check.Error = "download URL not configured"
+		return check
 	}
 
-	req, err := http.NewRequest("GET", pc.downloadURL, nil)
+	req, err := http.NewRequest("GET", targetURL, nil)
 	if err != nil {
-		return false, "", 0, err
+		check.Error = err.Error()
+		return check
 	}
 
 	var ttfb time.Duration
@@ -259,12 +366,18 @@ func (pc *ProxyChecker) checkByDownload(client *http.Client) (bool, string, time
 
 	resp, err := downloadClient.Do(req)
 	if err != nil {
-		return false, "", 0, err
+		check.TTFB = ttfb
+		check.Total = time.Since(start)
+		check.Error = err.Error()
+		return check
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return false, fmt.Sprintf("HTTP status: %d", resp.StatusCode), ttfb, nil
+		check.TTFB = ttfb
+		check.Total = time.Since(start)
+		check.Error = fmt.Sprintf("HTTP status: %d", resp.StatusCode)
+		return check
 	}
 
 	totalBytes := int64(0)
@@ -276,7 +389,7 @@ func (pc *ProxyChecker) checkByDownload(client *http.Client) (bool, string, time
 			totalBytes += int64(n)
 		}
 
-		if totalBytes >= pc.downloadMinSize {
+		if totalBytes >= minSize {
 			break
 		}
 
@@ -284,14 +397,16 @@ func (pc *ProxyChecker) checkByDownload(client *http.Client) (bool, string, time
 			break
 		}
 		if err != nil {
-			return false, fmt.Sprintf("Download error after %d bytes: %v", totalBytes, err), ttfb, nil
+			check.Error = fmt.Sprintf("download error after %d bytes: %v", totalBytes, err)
+			break
 		}
 	}
 
-	success := totalBytes >= pc.downloadMinSize
-	logMessage := fmt.Sprintf("Downloaded: %d bytes (min: %d)", totalBytes, pc.downloadMinSize)
-
-	return success, logMessage, ttfb, nil
+	check.TTFB = ttfb
+	check.Total = time.Since(start)
+	check.Bytes = totalBytes
+	check.Success = totalBytes >= minSize
+	return check
 }
 
 // UpdateProxies swaps in a new proxy set. Metrics are rendered from the current
@@ -366,9 +481,16 @@ func (pc *ProxyChecker) MetricsSnapshot() []metrics.ProxyMetric {
 }
 
 func (pc *ProxyChecker) CheckAllProxies() {
-	if _, err := pc.GetCurrentIP(); err != nil {
+	if _, err := pc.RefreshCurrentIP(); err != nil {
 		logger.Warn("Error getting current IP: %v", err)
-		return
+		// Методу ip без своего IP сравнивать не с чем. Остальным IP нужен только
+		// для отчёта: проверки идут, а в отчёт не уходит старый IP.
+		if pc.checkMethod == "ip" {
+			return
+		}
+		pc.mu.Lock()
+		pc.currentIP = ""
+		pc.mu.Unlock()
 	}
 
 	pc.mu.RLock()
@@ -376,6 +498,7 @@ func (pc *ProxyChecker) CheckAllProxies() {
 	copy(proxiesToCheck, pc.proxies)
 	pc.mu.RUnlock()
 
+	pc.directLeft.Store(directChecksPerRun)
 	runBoundedChecks(proxiesToCheck, pc.checkConcurrency, pc.checkProxyInternal)
 }
 
@@ -444,6 +567,36 @@ func (pc *ProxyChecker) GetProxyResultByStableID(stableID string) (bool, time.Du
 		lastCheck = r.lastCheck.Unix()
 	}
 	return r.status, r.latency, lastCheck, true
+}
+
+// GetDownloadChecksByStableID возвращает проверки скачиванием по каждому адресу
+// из последнего результата прокси с данным stable_id. nil — прокси неизвестен,
+// ещё не проверялся или проверялся методом ip/status.
+func (pc *ProxyChecker) GetDownloadChecksByStableID(stableID string) []DownloadCheck {
+	pc.mu.RLock()
+	var metricKey proxyMetricLabels
+	found := false
+	for _, proxy := range pc.proxies {
+		if proxy.StableID == "" {
+			proxy.StableID = proxy.GenerateStableID()
+		}
+		if proxy.StableID == stableID {
+			metricKey = proxyMetricKey(proxy)
+			found = true
+			break
+		}
+	}
+	pc.mu.RUnlock()
+
+	if !found {
+		return nil
+	}
+
+	v, ok := pc.results.Load(metricKey)
+	if !ok {
+		return nil
+	}
+	return v.(proxyResult).checks
 }
 
 func (pc *ProxyChecker) GetProxyByStableID(stableID string) (*models.ProxyConfig, bool) {
