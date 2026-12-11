@@ -88,9 +88,11 @@ func main() {
 		config.CLIConfig.Proxy.IpCheckUrl,
 		config.CLIConfig.Proxy.Timeout,
 		config.CLIConfig.Proxy.StatusCheckUrl,
-		config.CLIConfig.Proxy.DownloadUrl,
+		config.CLIConfig.Proxy.DownloadUrlTarget,
 		config.CLIConfig.Proxy.DownloadTimeout,
 		config.CLIConfig.Proxy.DownloadMinSize,
+		config.CLIConfig.Proxy.DownloadUrlCensor,
+		config.CLIConfig.Proxy.DownloadCensorMinSize,
 		config.CLIConfig.Proxy.CheckMethod,
 		config.CLIConfig.Proxy.CheckConcurrency,
 	)
