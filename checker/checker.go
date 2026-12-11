@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptrace"
 	"net/url"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -85,25 +86,47 @@ func NewProxyChecker(proxies []*models.ProxyConfig, startPort int, ipCheckURL st
 	}
 }
 
+// GetCurrentIP — публичный IP пробы, узнанный в начале текущего прохода.
+// До первого прохода узнаёт его сам.
 func (pc *ProxyChecker) GetCurrentIP() (string, error) {
-	if pc.ipInitialized && pc.currentIP != "" {
-		return pc.currentIP, nil
+	pc.mu.RLock()
+	ip, ok := pc.currentIP, pc.ipInitialized
+	pc.mu.RUnlock()
+	if ok && ip != "" {
+		return ip, nil
 	}
+	return pc.RefreshCurrentIP()
+}
 
-	resp, err := pc.httpClient.Get(pc.ipCheck)
+// RefreshCurrentIP узнаёт публичный IP пробы заново, напрямую — так же, как ходят
+// прямые проверки (без прокси из переменных окружения). Вызывается в начале каждого
+// прохода: IP в отчёте — тот, с которого шли проверки. Если на машине включат VPN,
+// IP (и AS на дашборде) сменится на следующем проходе.
+func (pc *ProxyChecker) RefreshCurrentIP() (string, error) {
+	client := &http.Client{
+		Transport: &http.Transport{DisableKeepAlives: true},
+		Timeout:   pc.httpClient.Timeout,
+	}
+	resp, err := client.Get(pc.ipCheck)
 	if err != nil {
 		return "", fmt.Errorf("error getting current IP: %v", err)
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return "", fmt.Errorf("error getting current IP: HTTP status %d", resp.StatusCode)
+	}
 
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
 		return "", fmt.Errorf("error reading response: %v", err)
 	}
 
-	pc.currentIP = string(body)
+	ip := strings.TrimSpace(string(body))
+	pc.mu.Lock()
+	pc.currentIP = ip
 	pc.ipInitialized = true
-	return pc.currentIP, nil
+	pc.mu.Unlock()
+	return ip, nil
 }
 
 func (pc *ProxyChecker) CheckProxy(proxy *models.ProxyConfig) {
@@ -458,9 +481,16 @@ func (pc *ProxyChecker) MetricsSnapshot() []metrics.ProxyMetric {
 }
 
 func (pc *ProxyChecker) CheckAllProxies() {
-	if _, err := pc.GetCurrentIP(); err != nil {
+	if _, err := pc.RefreshCurrentIP(); err != nil {
 		logger.Warn("Error getting current IP: %v", err)
-		return
+		// Методу ip без своего IP сравнивать не с чем. Остальным IP нужен только
+		// для отчёта: проверки идут, а в отчёт не уходит старый IP.
+		if pc.checkMethod == "ip" {
+			return
+		}
+		pc.mu.Lock()
+		pc.currentIP = ""
+		pc.mu.Unlock()
 	}
 
 	pc.mu.RLock()
